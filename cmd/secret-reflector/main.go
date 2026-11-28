@@ -50,6 +50,7 @@ func main() {
 	leaseNS := flag.String("leader-election-namespace", envOr("POD_NAMESPACE", "kube-system"), "namespace of the Lease")
 	leaseName := flag.String("leader-election-id", "secret-reflector", "name of the Lease")
 	logJSON := flag.Bool("log-json", true, "JSON logs")
+	allowPath := flag.String("allowlist", "", "YAML file that limits the controller to listed sources and target namespaces (see README)")
 	flag.Parse()
 
 	var h slog.Handler = slog.NewTextHandler(os.Stderr, nil)
@@ -58,6 +59,17 @@ func main() {
 	}
 	log := slog.New(h)
 	slog.SetDefault(log)
+
+	var allow *reflector.Allowlist
+	if *allowPath != "" {
+		a, err := reflector.LoadAllowlist(*allowPath)
+		if err != nil {
+			log.Error("allowlist", "err", err)
+			os.Exit(1)
+		}
+		allow = a
+		log.Info("allowlist mode", "sources", a.Keys())
+	}
 
 	cfg, err := restConfig(*kubeconfig)
 	if err != nil {
@@ -92,14 +104,14 @@ func main() {
 		nsFactory := informers.NewSharedInformerFactory(kc, 0)
 		nsInf := nsFactory.Core().V1().Namespaces().Informer()
 		r := &reflector.Reconciler{Client: kc, SecretMeta: secretInf.GetIndexer(), Namespaces: nsInf.GetIndexer(),
-			Recorder: recorder, Metrics: metrics, Log: log}
+			Recorder: recorder, Metrics: metrics, Log: log, Allow: allow}
 
 		enqueue := func(obj any) {
 			if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
 				obj = t.Obj
 			}
 			if m, ok := obj.(metav1.Object); ok {
-				if k := reflector.SourceOf(m); k != "" {
+				if k := r.SourceOfAllowed(m); k != "" {
 					queue.Add(k)
 				}
 			}

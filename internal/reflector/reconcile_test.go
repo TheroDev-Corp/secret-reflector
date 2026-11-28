@@ -16,7 +16,9 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
-func ns(name string) *corev1.Namespace { return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}} }
+func ns(name string) *corev1.Namespace {
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}
+}
 
 func source(ns, name, rv, auto string, typ corev1.SecretType, data string) *corev1.Secret {
 	return &corev1.Secret{

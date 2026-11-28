@@ -26,7 +26,12 @@ type Reconciler struct {
 	Recorder   record.EventRecorder // may be nil
 	Metrics    *Metrics
 	Log        *slog.Logger
+	// Allow, when set, limits the controller to the listed sources and target namespaces.
+	Allow *Allowlist
 }
+
+// FieldManager is recorded in managedFields of every write, so other writers can be detected.
+const FieldManager = "secret-reflector"
 
 func (r *Reconciler) log() *slog.Logger {
 	if r.Log != nil {
@@ -44,6 +49,16 @@ func (r *Reconciler) event(obj *corev1.Secret, typ, reason, msg string) {
 // Targets returns the namespaces where an automatic copy of the source must exist.
 func (r *Reconciler) Targets(src metav1.Object) map[string]bool {
 	out := map[string]bool{}
+	if r.Allow != nil {
+		for _, n := range r.Allow.Targets(src.GetNamespace() + "/" + src.GetName()) {
+			if o, ok, _ := r.Namespaces.GetByKey(n); ok {
+				if nsObj, ok := o.(*corev1.Namespace); ok && nsObj.DeletionTimestamp == nil {
+					out[n] = true
+				}
+			}
+		}
+		return out
+	}
 	if !IsSource(src) {
 		return out
 	}
@@ -64,7 +79,7 @@ func (r *Reconciler) existingCopies(key, name string) map[string]metav1.Object {
 	out := map[string]metav1.Object{}
 	for _, o := range r.SecretMeta.List() {
 		m, ok := o.(metav1.Object)
-		if ok && m.GetName() == name && IsAutoCopyOf(m, key) {
+		if ok && m.GetName() == name && IsAutoCopyOf(m, key) && r.Allow.TargetAllowed(key, m.GetNamespace()) {
 			out[m.GetNamespace()] = m
 		}
 	}
@@ -78,10 +93,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, key string) error {
 	if err != nil {
 		return nil // malformed key: nothing to retry
 	}
+	if !r.Allow.Has(key) {
+		return nil // not in the allowlist: not ours
+	}
 	want := map[string]bool{}
 	var src *corev1.Secret
 	if obj, exists, _ := r.SecretMeta.GetByKey(key); exists {
-		if m, ok := obj.(metav1.Object); ok && IsSource(m) {
+		if m, ok := obj.(metav1.Object); ok && (r.Allow != nil || IsSource(m)) {
 			src, err = r.Client.CoreV1().Secrets(ns).Get(ctx, name, metav1.GetOptions{})
 			switch {
 			case apierrors.IsNotFound(err):
@@ -90,7 +108,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key string) error {
 				r.Metrics.Errors.WithLabelValues("get").Inc()
 				return fmt.Errorf("get source %s: %w", key, err)
 			default:
-				if IsSource(src) { // trust the fresh object over the cache
+				if r.Allow != nil || IsSource(src) { // trust the fresh object over the cache
 					want = r.Targets(src)
 				}
 			}
@@ -156,7 +174,7 @@ func (r *Reconciler) ensureCopy(ctx context.Context, src *corev1.Secret, target 
 
 	cur, err := secrets.Get(ctx, src.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		if _, err = secrets.Create(ctx, desired, metav1.CreateOptions{}); err != nil {
+		if _, err = secrets.Create(ctx, desired, metav1.CreateOptions{FieldManager: FieldManager}); err != nil {
 			r.Metrics.Errors.WithLabelValues("create").Inc()
 			return err
 		}
@@ -175,13 +193,18 @@ func (r *Reconciler) ensureCopy(ctx context.Context, src *corev1.Secret, target 
 		r.event(src, corev1.EventTypeWarning, "ForeignTarget", fmt.Sprintf("%s/%s exists and is not a copy; left untouched", target, src.Name))
 		return nil
 	}
+	if w := otherWriter(cur); w != "" {
+		r.Metrics.ConflictingWriter.Inc()
+		r.log().Warn("copy was changed by another writer after us; only one controller may own copies", "source", key, "target", target, "writer", w)
+		r.event(src, corev1.EventTypeWarning, "ConflictingWriter", fmt.Sprintf("%s/%s was changed by %q after secret-reflector", target, src.Name, w))
+	}
 	if cur.Type != src.Type { // type is immutable: recreate our own copy
 		uid := cur.UID
 		if err := secrets.Delete(ctx, src.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); err != nil && !apierrors.IsNotFound(err) {
 			r.Metrics.Errors.WithLabelValues("recreate").Inc()
 			return err
 		}
-		if _, err := secrets.Create(ctx, desired, metav1.CreateOptions{}); err != nil {
+		if _, err := secrets.Create(ctx, desired, metav1.CreateOptions{FieldManager: FieldManager}); err != nil {
 			r.Metrics.Errors.WithLabelValues("recreate").Inc()
 			return err
 		}
@@ -199,7 +222,7 @@ func (r *Reconciler) ensureCopy(ctx context.Context, src *corev1.Secret, target 
 	for k, v := range desired.Annotations {
 		cur.Annotations[k] = v
 	}
-	if _, err := secrets.Update(ctx, cur, metav1.UpdateOptions{}); err != nil {
+	if _, err := secrets.Update(ctx, cur, metav1.UpdateOptions{FieldManager: FieldManager}); err != nil {
 		r.Metrics.Errors.WithLabelValues("update").Inc()
 		return err
 	}
@@ -210,6 +233,18 @@ func (r *Reconciler) ensureCopy(ctx context.Context, src *corev1.Secret, target 
 
 // SourceKeys returns the keys of all sources in the metadata cache and updates the gauges.
 func (r *Reconciler) SourceKeys() []string {
+	if r.Allow != nil {
+		keys := r.Allow.Keys()
+		copies := 0
+		for _, o := range r.SecretMeta.List() {
+			if m, ok := o.(metav1.Object); ok && r.Allow.Has(m.GetAnnotations()[AnnReflects]) && r.Allow.TargetAllowed(m.GetAnnotations()[AnnReflects], m.GetNamespace()) && truthy(m.GetAnnotations()[AnnAuto]) {
+				copies++
+			}
+		}
+		r.Metrics.Sources.Set(float64(len(keys)))
+		r.Metrics.Copies.Set(float64(copies))
+		return keys
+	}
 	var keys []string
 	copies := 0
 	for _, o := range r.SecretMeta.List() {
@@ -236,6 +271,41 @@ func SourceOf(m metav1.Object) string {
 	}
 	if r := m.GetAnnotations()[AnnReflects]; r != "" {
 		return r
+	}
+	return ""
+}
+
+// otherWriter returns the field manager that last changed the copy after secret-reflector did,
+// or "" when secret-reflector has never written it or wrote it last.
+func otherWriter(s *corev1.Secret) string {
+	var ours time.Time
+	for _, f := range s.ManagedFields {
+		if f.Manager == FieldManager && f.Time != nil && f.Time.After(ours) {
+			ours = f.Time.Time
+		}
+	}
+	if ours.IsZero() {
+		return ""
+	}
+	for _, f := range s.ManagedFields {
+		if f.Manager != FieldManager && f.Time != nil && f.Time.After(ours) {
+			return f.Manager
+		}
+	}
+	return ""
+}
+
+// SourceOfAllowed is SourceOf limited to the allowlist (all sources when it is nil).
+func (r *Reconciler) SourceOfAllowed(m metav1.Object) string {
+	if r.Allow == nil {
+		return SourceOf(m)
+	}
+	k := m.GetNamespace() + "/" + m.GetName()
+	if r.Allow.Has(k) {
+		return k
+	}
+	if src := m.GetAnnotations()[AnnReflects]; r.Allow.Has(src) && r.Allow.TargetAllowed(src, m.GetNamespace()) {
+		return src
 	}
 	return ""
 }
