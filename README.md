@@ -71,7 +71,9 @@ Flags: `-allowlist`, `-listen`, `-resync`, `-workers`, `-kube-api-qps`, `-kube-a
 
 ## Deploy
 
-`deploy/rbac.yaml` (ServiceAccount, cluster-wide Secrets and Namespaces, Events, a Lease in its own namespace) and `deploy/deployment.yaml` (2 replicas, non-root, read-only root filesystem, 64 MiB limit).
+`deploy/rbac.yaml` (ServiceAccount, cluster-wide Secrets and Namespaces, Events, a Lease in its own namespace) and `deploy/deployment.yaml` (2 replicas, runs as nobody 65534:65534, read-only root filesystem, 64 MiB limit).
+
+The image is `FROM scratch` with the static binary only (no shell, libc or CA bundle) and runs as nobody (65534:65534).
 
 Switching from Emberstack: scale Emberstack to zero, then start this controller. Switching back: scale this controller to zero, then start Emberstack. Never run both at once.
 
