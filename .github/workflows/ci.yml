@@ -17,9 +17,22 @@ jobs:
       - run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
       - run: go test -race -count=1 -cover ./...
       - run: go build ./cmd/secret-reflector
-  e2e:
-    needs: test
+  chart:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: helm lint charts/secret-reflector
+      - run: helm lint charts/secret-reflector -f charts/secret-reflector/ci/msk-pilot-values.yaml
+      - run: helm template t charts/secret-reflector -f charts/secret-reflector/ci/msk-pilot-values.yaml > /dev/null
+      - name: Two replicas without leader election must be rejected
+        run: "! helm template t charts/secret-reflector --set leaderElection.enabled=false"
+  e2e:
+    needs: [test, chart]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        deploy: [manifests, helm]
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -34,7 +47,10 @@ jobs:
         with:
           cluster_name: e2e
       - run: kind load docker-image ghcr.io/therodev-corp/secret-reflector:v0.1.0 --name e2e
+      - uses: azure/setup-helm@v4
       - run: ./test/e2e.sh
+        env:
+          E2E_DEPLOY: ${{ matrix.deploy }}
   image:
     needs: [test, e2e]
     if: startsWith(github.ref, 'refs/tags/v')

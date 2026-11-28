@@ -1,0 +1,10 @@
+apiVersion: v2
+name: secret-reflector
+description: Drop-in replacement for emberstack/kubernetes-reflector (automatic reflection of Secrets), with an optional allowlist for pilots.
+type: application
+version: 0.1.0
+appVersion: "v0.1.0"
+home: https://github.com/TheroDev-Corp/secret-reflector
+sources: [https://github.com/TheroDev-Corp/secret-reflector]
+annotations:
+  artifacthub.io/license: Apache-2.0

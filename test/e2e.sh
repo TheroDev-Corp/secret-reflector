@@ -42,11 +42,17 @@ kubectl -n proxy delete secret wildcard-403404502-xyz-tls --ignore-not-found >/d
 kubectl -n proxy create secret generic wildcard-403404502-xyz-tls --from-literal=tls.crt=old >/dev/null
 FOREIGN_UID=$(kubectl -n proxy get secret wildcard-403404502-xyz-tls -o jsonpath='{.metadata.uid}')
 
-kubectl apply -f deploy/rbac.yaml >/dev/null
-if [ "$NODE_SELECTOR_FIX" = 1 ]; then
-  sed '/nodeSelector:/,+1d' deploy/msk-pilot.yaml | kubectl apply -f - >/dev/null
+if [ "${E2E_DEPLOY:-manifests}" = helm ]; then
+  # the chart with the MSK pilot values; test clusters have no worker label
+  helm upgrade --install secret-reflector charts/secret-reflector -n kube-system \
+    -f charts/secret-reflector/ci/msk-pilot-values.yaml --set-json 'nodeSelector={}' --wait --timeout 3m >/dev/null || fail "helm install"
 else
-  kubectl apply -f deploy/msk-pilot.yaml >/dev/null
+  kubectl apply -f deploy/rbac.yaml >/dev/null
+  if [ "$NODE_SELECTOR_FIX" = 1 ]; then
+    sed '/nodeSelector:/,+1d' deploy/msk-pilot.yaml | kubectl apply -f - >/dev/null
+  else
+    kubectl apply -f deploy/msk-pilot.yaml >/dev/null
+  fi
 fi
 kubectl -n kube-system rollout status deploy/secret-reflector --timeout=180s >/dev/null || fail "rollout"
 for p in $(kubectl -n kube-system get pods -l app.kubernetes.io/name=secret-reflector -o jsonpath='{.items[*].metadata.name}'); do

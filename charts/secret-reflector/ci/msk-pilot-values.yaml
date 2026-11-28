@@ -1,0 +1,9 @@
+# MSK pilot: only the two wildcard TLS sources; the Teleport CNPG CA is out of scope.
+nodeSelector:
+  node-role.kubernetes.io/worker: "true"
+allowlist:
+  sources:
+    - source: cert-manager/wildcard-therodev-tls
+      targets: [3xui, argocd, cattle-system, cdn, excalidraw, identity, monitoring, netbird, networking, remnashop, storage, teleport, therodev-website]
+    - source: cert-manager/wildcard-403404502-xyz-tls
+      targets: [proxy, remnanode-relay-03, remnanode-relay-04, remnashop, remnaware-subscription]

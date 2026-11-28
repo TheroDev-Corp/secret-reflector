@@ -1,0 +1,11 @@
+{{- if .Values.allowlist.sources }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "secret-reflector.fullname" . }}-allowlist
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "secret-reflector.labels" . | nindent 4 }}
+data:
+  allowlist.yaml: |
+    {{- dict "sources" .Values.allowlist.sources | toYaml | nindent 4 }}
+{{- end }}
