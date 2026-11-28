@@ -1,2 +1,3 @@
 bin/
 /secret-reflector
+/cmd/secret-reflector/secret-reflector
