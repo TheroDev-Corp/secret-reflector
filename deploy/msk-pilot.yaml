@@ -33,6 +33,8 @@ spec:
         node-role.kubernetes.io/worker: "true"
       securityContext:
         runAsNonRoot: true
+        runAsUser: 65534 # nobody
+        runAsGroup: 65534
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: secret-reflector
