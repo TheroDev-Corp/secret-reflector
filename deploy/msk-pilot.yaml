@@ -1,0 +1,60 @@
+# MSK pilot: secret-reflector limited to the two wildcard TLS sources and their approved targets.
+# Use together with deploy/rbac.yaml. Teleport CNPG CA and every other Secret are out of scope:
+# with an allowlist the controller ignores unlisted sources entirely.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: secret-reflector-allowlist
+  namespace: kube-system
+data:
+  allowlist.yaml: |
+    sources:
+      - source: cert-manager/wildcard-therodev-tls
+        targets: [3xui, argocd, cattle-system, cdn, excalidraw, identity, monitoring, netbird, networking, remnashop, storage, teleport, therodev-website]
+      - source: cert-manager/wildcard-403404502-xyz-tls
+        targets: [proxy, remnanode-relay-03, remnanode-relay-04, remnashop, remnaware-subscription]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: secret-reflector
+  namespace: kube-system
+  labels: {app.kubernetes.io/name: secret-reflector}
+spec:
+  replicas: 2 # one leader writes; the other waits on the Lease
+  selector:
+    matchLabels: {app.kubernetes.io/name: secret-reflector}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: secret-reflector}
+    spec:
+      serviceAccountName: secret-reflector
+      nodeSelector:
+        node-role.kubernetes.io/worker: "true"
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: secret-reflector
+          image: ghcr.io/therodev-corp/secret-reflector:v0.1.0
+          args: ["-allowlist=/etc/secret-reflector/allowlist.yaml"]
+          env:
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: GOMEMLIMIT
+              value: 40MiB
+          ports: [{name: http, containerPort: 8080}]
+          resources:
+            requests: {cpu: 10m, memory: 24Mi}
+            limits: {memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: allowlist, mountPath: /etc/secret-reflector, readOnly: true}
+          livenessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 20}
+          readinessProbe: {httpGet: {path: /readyz, port: http}, periodSeconds: 10}
+      volumes:
+        - name: allowlist
+          configMap: {name: secret-reflector-allowlist}
