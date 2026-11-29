@@ -1,0 +1,74 @@
+image:
+  repository: ghcr.io/therodev-corp/secret-reflector
+  # defaults to the chart's appVersion
+  tag: ""
+  # optional; when set the image is pulled by digest (tag is ignored)
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# 2 replicas share a Lease; only the leader writes copies.
+replicaCount: 2
+
+leaderElection:
+  enabled: true
+
+# Allowlist mode. When `sources` is not empty the controller handles only these sources and creates
+# copies exactly in their targets; every other Secret (annotated for Emberstack or not) is ignored.
+# When empty, the controller follows the Emberstack annotations on all Secrets.
+allowlist:
+  sources: []
+  # - source: cert-manager/wildcard-therodev-tls
+  #   targets: [3xui, argocd, netbird]
+
+# Full re-check of all sources.
+resync: 30m
+workers: 2
+kubeAPI:
+  qps: 5
+  burst: 10
+logJSON: true
+extraArgs: []
+
+# Soft memory limit for the Go runtime; keep it below resources.limits.memory.
+goMemLimit: 40MiB
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 24Mi
+  limits:
+    memory: 64Mi
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+rbac:
+  create: true
+
+# The image runs as nobody; keep these in line with it.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65534
+  runAsGroup: 65534
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+metrics:
+  port: 8080
+  # adds prometheus.io/* annotations to the pods
+  podAnnotations: true
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""

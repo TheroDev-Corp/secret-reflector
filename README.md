@@ -77,13 +77,24 @@ The image is `FROM scratch` with the static binary only (no shell, libc or CA bu
 
 Switching from Emberstack: scale Emberstack to zero, then start this controller. Switching back: scale this controller to zero, then start Emberstack. Never run both at once.
 
+### Helm chart
+
+`charts/secret-reflector`: image (tag or digest), replicas with leader election (two replicas without it are rejected at render time), resources, allowlist (`allowlist.sources`), RBAC, ServiceAccount, security contexts (nobody 65534:65534), node selector/tolerations/affinity. The MSK pilot values are in `charts/secret-reflector/ci/msk-pilot-values.yaml`.
+
+```bash
+helm upgrade --install secret-reflector charts/secret-reflector -n kube-system -f charts/secret-reflector/ci/msk-pilot-values.yaml
+helm rollback secret-reflector <revision> -n kube-system
+```
+
+Changing the allowlist rolls the pods (checksum annotation). A namespace removed from the list keeps its copy — the controller never touches anything outside the list — so delete that copy by hand if it should go. `helm uninstall` removes the controller and its RBAC; copies stay.
+
 Images: `ghcr.io/therodev-corp/secret-reflector:vX.Y.Z` (linux/amd64, linux/arm64), built by CI on `v*` tags.
 
 ## Tests
 
 `go test -race ./...` — unit tests on fake clients: list matching, targets, adoption without rewrite, rotation in place, foreign Secrets, type change, deleted source, source without annotations, namespace leaving the list, replaced copy, one failing target, gauges; allowlist parsing, unlisted annotated source ignored (no API calls), targets taken from the list, nothing deleted outside it, conflicting writer detected and adoption not reported, the shipped MSK pilot allowlist.
 
-`test/e2e.sh` — runs in CI on kind (and on any throwaway cluster): deploys the MSK pilot with 2 replicas and checks that copies appear exactly in the allowlisted namespaces, an annotated but unlisted source (the CA) and an unannotated Secret are ignored, a foreign Opaque Secret is untouched, only the Lease holder writes, and after the leader is deleted the standby takes over and propagates a rotation with no conflicting writer.
+`test/e2e.sh` — runs in CI on kind twice, with the plain manifests and with the Helm chart (`E2E_DEPLOY=helm`), (and on any throwaway cluster): deploys the MSK pilot with 2 replicas and checks that copies appear exactly in the allowlisted namespaces, an annotated but unlisted source (the CA) and an unannotated Secret are ignored, a foreign Opaque Secret is untouched, only the Lease holder writes, and after the leader is deleted the standby takes over and propagates a rotation with no conflicting writer.
 
 End-to-end on a K3s v1.36.5+k3s1 stand (cert-manager v1.21.3, Emberstack 10.0.81, 141 Secrets including 35 Helm-like Secrets of ~150 KiB, two wildcard certificates and a CA reflected into 17 namespaces, two foreign Opaque Secrets with a source's name):
 
