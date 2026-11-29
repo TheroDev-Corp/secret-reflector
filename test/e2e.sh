@@ -49,6 +49,11 @@ else
   kubectl apply -f deploy/msk-pilot.yaml >/dev/null
 fi
 kubectl -n kube-system rollout status deploy/secret-reflector --timeout=180s >/dev/null || fail "rollout"
+for p in $(kubectl -n kube-system get pods -l app.kubernetes.io/name=secret-reflector -o jsonpath='{.items[*].metadata.name}'); do
+  [ "$(kubectl get --raw "/api/v1/namespaces/kube-system/pods/$p:8080/proxy/readyz")" = "ok" ] || fail "$p not ready"
+  [ "$(kubectl -n kube-system get pod "$p" -o jsonpath='{.spec.securityContext.runAsUser}:{.spec.securityContext.runAsGroup}')" = "65534:65534" ] || fail "$p not running as nobody"
+done
+ok "both replicas ready, running as 65534:65534"
 
 src1=$(hash_of cert-manager wildcard-therodev-tls); src2=$(hash_of cert-manager wildcard-403404502-xyz-tls)
 in_sync() { local h=$1 s=$2 n; shift 2; for n in "$@"; do [ "$(hash_of "$n" "$s" 2>/dev/null)" = "$h" ] || return 1; done; }

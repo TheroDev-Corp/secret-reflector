@@ -8,7 +8,10 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
     -ldflags="-s -w -X main.version=${VERSION}" -o /out/secret-reflector ./cmd/secret-reflector
 
-FROM gcr.io/distroless/static-debian12:nonroot
-COPY --from=build /out/secret-reflector /secret-reflector
-USER 65532:65532
+# Static binary only: no shell, no libc, no CA bundle. In-cluster access uses the mounted
+# ServiceAccount token and CA, so nothing else is needed.
+FROM scratch
+COPY --from=build --chown=65534:65534 /out/secret-reflector /secret-reflector
+# nobody:nogroup
+USER 65534:65534
 ENTRYPOINT ["/secret-reflector"]
