@@ -101,8 +101,13 @@ func TestCopyObserverStatusesAndPayloadScope(t *testing.T) {
 	if got := secretRequests(t, kc.Actions()); !slices.Equal(got, []string{"current/cert", "drifted/cert", "keys/cert", testSource}) {
 		t.Fatalf("payload GETs = %v", got)
 	}
-	if got := secretRequests(t, mc.Actions()); !slices.Equal(got, []string{"current/cert", "denied/cert", "drifted/cert", "foreign/cert", "keys/cert", "missing/cert", testSource}) {
-		t.Fatalf("metadata GETs = %v", got)
+	wantMetadata := []string{"current/cert", "denied/cert", "drifted/cert", "foreign/cert", "keys/cert", "missing/cert"}
+	for range len(want) + 1 {
+		wantMetadata = append(wantMetadata, testSource)
+	}
+	slices.Sort(wantMetadata)
+	if got := secretRequests(t, mc.Actions()); !slices.Equal(got, wantMetadata) {
+		t.Fatalf("metadata GETs = %v, want %v", got, wantMetadata)
 	}
 	kc.ClearActions()
 	assertStatuses(t, observe(o), want)
@@ -153,6 +158,67 @@ func TestCopyObserverRacesAndRetries(t *testing.T) {
 			})
 			assertStatuses(t, observe(o), map[string]copyStatus{"target": copyUnavailable})
 			assertStatuses(t, observe(o), map[string]copyStatus{"target": copyCurrent})
+		})
+	}
+}
+
+func TestCopyObserverSourceRotatesBetweenTargets(t *testing.T) {
+	src := source("src", "cert", "13", "", corev1.SecretTypeTLS, "A")
+	first := autoCopy("first", "cert", testSource, "13", corev1.SecretTypeTLS, "A")
+	second := autoCopy("second", "cert", testSource, "13", corev1.SecretTypeTLS, "B")
+	o, kc, mc := observerFixture(t, "first,second", []*corev1.Namespace{ns("first"), ns("second")}, src, first, second)
+	kc.PrependReactor("get", "secrets", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.GetNamespace() != "first" || src.ResourceVersion != "13" {
+			return false, nil, nil
+		}
+		src.ResourceVersion = "20"
+		src.Data["tls.crt"] = []byte("C")
+		second.ResourceVersion = "21"
+		second.Data["tls.crt"] = []byte("A")
+		for _, secret := range []*corev1.Secret{src, second} {
+			if err := kc.Tracker().Update(secretResource, secret, secret.Namespace); err != nil {
+				t.Fatal(err)
+			}
+			if err := mc.Tracker().Update(secretResource, meta(secret), secret.Namespace); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return false, nil, nil
+	})
+
+	assertStatuses(t, observe(o), map[string]copyStatus{"first": copyUnavailable, "second": copyDrifted})
+	assertStatuses(t, observe(o), map[string]copyStatus{"first": copyDrifted, "second": copyDrifted})
+	kc.ClearActions()
+	assertStatuses(t, observe(o), map[string]copyStatus{"first": copyDrifted, "second": copyDrifted})
+	if got := secretRequests(t, kc.Actions()); len(got) != 0 {
+		t.Fatalf("payload GETs for unchanged versions after rotation = %v", got)
+	}
+}
+
+func TestCopyObserverRejectsStatusesWhenSourceDisappears(t *testing.T) {
+	for name, was := range map[string]copyStatus{
+		"current": copyCurrent,
+		"foreign": copyForeign,
+		"missing": copyMissing,
+		"pending": copyNamespacePending,
+	} {
+		t.Run(name, func(t *testing.T) {
+			src := source("src", "cert", "13", "", corev1.SecretTypeTLS, "fake")
+			o, kc, mc := observerFixture(t, name, []*corev1.Namespace{ns("current"), ns("foreign"), ns("missing")},
+				src, autoCopy("current", "cert", testSource, "13", corev1.SecretTypeTLS, "fake"),
+				foreign("foreign", "cert", corev1.SecretTypeOpaque))
+			assertStatuses(t, observe(o), map[string]copyStatus{name: was})
+			kc.ClearActions()
+			kc.PrependReactor("get", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if err := mc.Tracker().Delete(secretResource, src.Namespace, src.Name); err != nil {
+					t.Fatal(err)
+				}
+				return false, nil, nil
+			})
+			assertStatuses(t, observe(o), map[string]copyStatus{name: copySourceMissing})
+			if got := secretRequests(t, kc.Actions()); len(got) != 0 {
+				t.Fatalf("unexpected payload GETs = %v", got)
+			}
 		})
 	}
 }

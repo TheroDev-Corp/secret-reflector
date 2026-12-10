@@ -148,22 +148,45 @@ func (o *CopyObserver) Run(ctx context.Context, metrics *Metrics) {
 
 func (o *CopyObserver) checkSource(ctx context.Context, key string, publish func(copyPair, copyStatus)) {
 	ns, name, _ := strings.Cut(key, "/")
-	source, err := o.meta.Resource(secretResource).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
-	// The source payload is lazily loaded once, only if at least one pair
-	// needs a fresh comparison. A failed load is retried in a later check.
-	loadSource := lazySourcePayload(ctx, o.client, source)
+	sourceSecrets := o.meta.Resource(secretResource).Namespace(ns)
+	var source *metav1.PartialObjectMetadata
+	var loadSource func() *corev1.Secret
 	for _, pair := range o.pairs[key] {
 		if ctx.Err() != nil {
 			return
 		}
-		status := copyUnavailable
-		switch {
-		case apierrors.IsNotFound(err):
-			status = copySourceMissing
-		case err == nil:
-			status = o.checkTarget(ctx, key, pair, source, loadSource)
+		if source == nil {
+			meta, err := sourceSecrets.Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				status := copyUnavailable
+				if apierrors.IsNotFound(err) {
+					status = copySourceMissing
+				}
+				publish(pair, status)
+				continue
+			}
+			source, loadSource = meta, lazySourcePayload(ctx, o.client, meta)
 		}
-		publish(pair, status)
+
+		candidate := o.checkTarget(ctx, key, pair, source, loadSource)
+		// Bracket the target reads with live source metadata. An unchanged UID
+		// and resourceVersion let later pairs reuse the transient source data.
+		latest, err := sourceSecrets.Get(ctx, name, metav1.GetOptions{})
+		switch {
+		case err != nil:
+			source, loadSource = nil, nil
+			candidate.status = copyUnavailable
+			if apierrors.IsNotFound(err) {
+				candidate.status = copySourceMissing
+			}
+		case versionOf(latest) != versionOf(source):
+			source, loadSource = latest, lazySourcePayload(ctx, o.client, latest)
+			candidate.status = copyUnavailable
+		}
+		if candidate.status == copyCurrent || candidate.status == copyDrifted {
+			o.verified[pair] = candidate
+		}
+		publish(pair, candidate.status)
 	}
 }
 
@@ -182,45 +205,44 @@ func lazySourcePayload(ctx context.Context, client kubernetes.Interface, meta *m
 	}
 }
 
-func (o *CopyObserver) checkTarget(ctx context.Context, key string, pair copyPair, source *metav1.PartialObjectMetadata, loadSource func() *corev1.Secret) copyStatus {
+func (o *CopyObserver) checkTarget(ctx context.Context, key string, pair copyPair, source *metav1.PartialObjectMetadata, loadSource func() *corev1.Secret) verifiedCopy {
 	ns, err := o.client.CoreV1().Namespaces().Get(ctx, pair.targetNamespace, metav1.GetOptions{})
 	switch {
 	case apierrors.IsNotFound(err):
-		return copyNamespacePending
+		return verifiedCopy{status: copyNamespacePending}
 	case err != nil:
-		return copyUnavailable
+		return verifiedCopy{status: copyUnavailable}
 	case ns.DeletionTimestamp != nil || ns.Status.Phase == corev1.NamespaceTerminating:
-		return copyNamespacePending
+		return verifiedCopy{status: copyNamespacePending}
 	}
 
 	target, err := o.meta.Resource(secretResource).Namespace(pair.targetNamespace).Get(ctx, pair.secret, metav1.GetOptions{})
 	switch {
 	case apierrors.IsNotFound(err):
-		return copyMissing
+		return verifiedCopy{status: copyMissing}
 	case err != nil:
-		return copyUnavailable
+		return verifiedCopy{status: copyUnavailable}
 	case target.Annotations[AnnReflects] != key:
-		return copyForeign
+		return verifiedCopy{status: copyForeign}
 	}
 
 	version := copyVersion{versionOf(source), versionOf(target), target.Annotations[AnnVersion]}
 	if cached, ok := o.verified[pair]; ok && cached.version == version {
-		return cached.status
+		return cached
 	}
 	src := loadSource()
 	if src == nil {
-		return copyUnavailable
+		return verifiedCopy{status: copyUnavailable}
 	}
 	dst, err := o.client.CoreV1().Secrets(pair.targetNamespace).Get(ctx, pair.secret, metav1.GetOptions{})
 	if err != nil || versionOf(dst) != version.target ||
 		dst.Annotations[AnnReflects] != key || dst.Annotations[AnnVersion] != version.reflectedVersion {
-		return copyUnavailable
+		return verifiedCopy{status: copyUnavailable}
 	}
 
 	status := copyDrifted
 	if maps.EqualFunc(src.Data, dst.Data, bytes.Equal) {
 		status = copyCurrent
 	}
-	o.verified[pair] = verifiedCopy{version, status}
-	return status
+	return verifiedCopy{version, status}
 }

@@ -76,7 +76,8 @@ Each configured source and target pair has a `secret_reflector_copy_status` gaug
 `secret`, and `target_namespace`. The fleet's vmagent adds `cluster` when it scrapes.
 The active Lease holder serves these series. With leader election disabled, the singleton
 serves them. Choose the active pod for the configured Lease (`spec.holderIdentity`), since a
-recently replaced leader can still have samples in the metrics store.
+recently replaced leader can still have samples in the metrics store. The old leader
+stops serving copy gauges when renewal fails, before attempting to release its Lease.
 
 | Status | Meaning |
 |---|---|
@@ -89,7 +90,8 @@ recently replaced leader can still have samples in the metrics store.
 | 6 | Source Secret is missing |
 
 The timestamp is Unix seconds at completion, including failed attempts. It starts at zero.
-The source is checked first, followed by the target namespace and the named Secret there.
+The observer checks the source, then the target namespace and the named Secret there.
+It rechecks the source metadata before publishing each pair to detect changes during the read.
 Secret events trigger checks, and a full sweep is queued every two minutes. One worker
 uses a shared 1 QPS, burst 2 budget across its API clients, so checks for large allowlists
 can take several minutes. Only allowlisted source or copy payloads are read, and only
