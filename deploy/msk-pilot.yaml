@@ -38,7 +38,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: secret-reflector
-          image: ghcr.io/therodev-corp/secret-reflector:v0.1.0
+          image: ghcr.io/therodev-corp/secret-reflector:v0.1.1
           args: ["-allowlist=/etc/secret-reflector/allowlist.yaml"]
           env:
             - name: POD_NAMESPACE

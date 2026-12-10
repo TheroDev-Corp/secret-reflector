@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end check of the MSK pilot on a throwaway cluster (kind in CI, any test cluster locally).
-# Needs: kubectl pointed at the cluster, image ghcr.io/therodev-corp/secret-reflector:v0.1.0 loaded into it.
+# Needs: kubectl pointed at the cluster, image ghcr.io/therodev-corp/secret-reflector:v0.1.1 loaded into it.
 # Checks:
 #   - copies appear exactly in the allowlisted namespaces;
 #   - an annotated but unlisted source (the Teleport CNPG CA) and an unannotated Secret are not processed;
@@ -18,7 +18,7 @@ wait_for() { local i; for i in $(seq 1 "${2:-60}"); do eval "$1" && return 0; sl
 
 THERO_TARGETS="3xui argocd cattle-system cdn excalidraw identity monitoring netbird networking remnashop storage teleport therodev-website"
 XYZ_TARGETS="proxy remnanode-relay-03 remnanode-relay-04 remnashop remnaware-subscription"
-for n in cert-manager $THERO_TARGETS $XYZ_TARGETS homarr; do kubectl create ns "$n" --dry-run=client -o yaml | kubectl apply -f - >/dev/null; done
+for n in cert-manager ${THERO_TARGETS/ therodev-website/} $XYZ_TARGETS homarr; do kubectl create ns "$n" --dry-run=client -o yaml | kubectl apply -f - >/dev/null; done
 
 tls() { # ns name payload [annotations...]
   local ns=$1 name=$2 data=$3; shift 3
@@ -63,7 +63,7 @@ ok "both replicas ready, running as 65534:65534"
 
 src1=$(hash_of cert-manager wildcard-therodev-tls); src2=$(hash_of cert-manager wildcard-403404502-xyz-tls)
 in_sync() { local h=$1 s=$2 n; shift 2; for n in "$@"; do [ "$(hash_of "$n" "$s" 2>/dev/null)" = "$h" ] || return 1; done; }
-wait_for "in_sync $src1 wildcard-therodev-tls $THERO_TARGETS" || fail "therodev copies"
+wait_for "in_sync $src1 wildcard-therodev-tls ${THERO_TARGETS/ therodev-website/}" || fail "therodev copies"
 wait_for "in_sync $src2 wildcard-403404502-xyz-tls ${XYZ_TARGETS/proxy /}" || fail "xyz copies"
 ok "copies in all allowlisted namespaces"
 
@@ -76,15 +76,52 @@ ok "unannotated Secret ignored"
 [ "$(kubectl -n proxy get secret wildcard-403404502-xyz-tls -o jsonpath='{.metadata.uid}/{.type}')" = "$FOREIGN_UID/Opaque" ] || fail "foreign Opaque changed"
 ok "foreign Opaque untouched"
 
-metric() { kubectl get --raw "/api/v1/namespaces/kube-system/pods/$1:8080/proxy/metrics" | awk -v m="$2" '$1 ~ "^"m {s+=$2} END{print s+0}'; }
-leader=$(kubectl -n kube-system get lease secret-reflector -o jsonpath='{.spec.holderIdentity}')
+pod_metrics() { kubectl get --raw "/api/v1/namespaces/kube-system/pods/$1:8080/proxy/metrics"; }
+lease_holder() { kubectl -n kube-system get lease secret-reflector -o jsonpath='{.spec.holderIdentity}'; }
+copy_status() {
+  local data=$1 secret=$2 target=$3
+  awk -v secret="$secret" -v target="$target" '
+    index($1, "source_namespace=\"cert-manager\"") &&
+    index($1, "secret=\"" secret "\"") && index($1, "target_namespace=\"" target "\"") {
+      if ($1 ~ /^secret_reflector_copy_status\{/) { status=$2 }
+      if ($1 ~ /^secret_reflector_copy_last_check_timestamp_seconds\{/) { checked=$2 }
+    }
+    END { if (status != "" && checked > 0) print status }
+  ' <<<"$data"
+}
+copy_is() {
+  local leader data
+  leader=$(lease_holder) && [ -n "$leader" ] && data=$(pod_metrics "$leader") || return 1
+  [ "$(copy_status "$data" "$1" "$2")" = "$3" ]
+}
+metric() { pod_metrics "$1" | awk -v m="$2" '$1 ~ "^"m {s+=$2} END{print s+0}'; }
+leader=$(lease_holder)
 pods=$(kubectl -n kube-system get pods -l app.kubernetes.io/name=secret-reflector -o jsonpath='{.items[*].metadata.name}')
 [ "$(echo "$pods" | wc -w)" -eq 2 ] || fail "expected 2 replicas"
 for p in $pods; do
   w=$(metric "$p" secret_reflector_writes_total)
-  if [ "$p" = "$leader" ]; then [ "$w" -gt 0 ] || fail "leader $p wrote nothing"; else [ "$w" -eq 0 ] || fail "standby $p wrote $w times"; fi
+  if [ "$p" = "$leader" ]; then
+    [ "$w" -gt 0 ] || fail "leader $p wrote nothing"
+  else
+    [ "$w" -eq 0 ] || fail "standby $p wrote $w times"
+    data=$(pod_metrics "$p")
+    if grep -E '^secret_reflector_copy_(status|last_check_timestamp_seconds)\{' <<<"$data" >/dev/null; then
+      fail "standby $p exposes copy metrics"
+    fi
+  fi
 done
 ok "one Lease holder ($leader); only it writes"
+
+thero_secret=wildcard-therodev-tls
+xyz_secret=wildcard-403404502-xyz-tls
+wait_for 'copy_is "$thero_secret" therodev-website 4' || fail "absent namespace metric"
+wait_for 'copy_is "$xyz_secret" proxy 5' || fail "foreign copy metric"
+wait_for 'copy_is "$thero_secret" 3xui 1' || fail "current copy metric"
+kubectl create ns therodev-website >/dev/null
+wait_for 'copy_is "$thero_secret" therodev-website 1' || fail "new namespace copy metric"
+wait_for "in_sync $src1 wildcard-therodev-tls $THERO_TARGETS" || fail "therodev copies including new namespace"
+ok "leader reports current, foreign and absent namespace states"
+
 
 kubectl -n kube-system delete pod "$leader" --wait=false >/dev/null
 tls cert-manager wildcard-403404502-xyz-tls v2
@@ -98,4 +135,40 @@ c=0; for p in $(kubectl -n kube-system get pods -l app.kubernetes.io/name=secret
   c=$((c + $(metric "$p" secret_reflector_conflicting_writer_total))); done
 [ "$c" -eq 0 ] || fail "conflicting writer reported"
 ok "no conflicting writer"
+wait_for 'copy_is "$xyz_secret" remnanode-relay-03 1' || fail "current copy metric after leadership change"
+# Keep reflected-version unchanged. An external write to the payload must be
+# visible even when the version marker still matches the source.
+kubectl -n remnanode-relay-03 patch secret "$xyz_secret" --type merge \
+  -p '{"data":{"tls.crt":"c3ludGhldGljLWRyaWZ0"}}' >/dev/null
+wait_for 'copy_is "$xyz_secret" remnanode-relay-03 2' || fail "same reflected-version drift metric"
+tls cert-manager "$xyz_secret" v3
+src2=$(hash_of cert-manager "$xyz_secret")
+wait_for "in_sync $src2 wildcard-403404502-xyz-tls ${XYZ_TARGETS/proxy /}" || fail "repair of drift by source rotation"
+wait_for 'copy_is "$xyz_secret" remnanode-relay-03 1' || fail "current copy metric after drift repair"
+kubectl -n cert-manager delete secret "$xyz_secret" >/dev/null
+wait_for 'copy_is "$xyz_secret" remnanode-relay-03 6' || fail "missing source metric"
+ok "payload drift, rotation and source absence reported"
+
+# With Helm the allowlist checksum triggers the pod rollout. A plain manifest
+# uses a fresh process after changing the startup ConfigMap.
+if [ "${E2E_DEPLOY:-manifests}" = helm ]; then
+  values=$(mktemp)
+  trap 'rm -f -- "$values"' EXIT
+  sed 's/, therodev-website//' charts/secret-reflector/ci/msk-pilot-values.yaml >"$values"
+  helm upgrade secret-reflector charts/secret-reflector -n kube-system \
+    -f "$values" --set-json 'nodeSelector={}' --wait --timeout 3m >/dev/null || fail "helm allowlist update"
+else
+  sed 's/, therodev-website//' deploy/msk-pilot.yaml |
+    sed '/^---/,$d' | kubectl apply -f - >/dev/null
+  kubectl -n kube-system rollout restart deploy/secret-reflector >/dev/null
+fi
+kubectl -n kube-system rollout status deploy/secret-reflector --timeout=180s >/dev/null || fail "allowlist rollout"
+wait_for 'copy_is "$thero_secret" 3xui 1' || fail "retained pair after allowlist rollout"
+data=$(pod_metrics "$(lease_holder)")
+if grep -E '^secret_reflector_copy_(status|last_check_timestamp_seconds)\{' <<<"$data" |
+  grep -F 'target_namespace="therodev-website"' >/dev/null; then
+  fail "removed target still emits metrics"
+fi
+[ "$(hash_of therodev-website "$thero_secret")" = "$src1" ] || fail "removed target copy changed"
+ok "allowlist rollout pruned the metric pair and preserved the target copy"
 echo "E2E PASSED"

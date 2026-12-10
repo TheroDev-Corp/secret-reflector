@@ -37,8 +37,8 @@ With an allowlist the controller handles **only** the listed sources — every o
 
 ## Behaviour
 
-- **Metadata-only watch.** Secrets are watched as `PartialObjectMetadata`; the controller never keeps the payload of unrelated Secrets (Helm releases, keys) in memory or on the wire. A full `GET` is made only for a changed source and for a copy that must be written.
-- **No rewrite when up to date.** A copy that carries the source's `reflected-version` costs no API call.
+- **Metadata-only watch.** Secrets are watched as `PartialObjectMetadata`; the controller never keeps the payload of unrelated Secrets (Helm releases, keys) in memory or on the wire. The reconciler fetches full Secrets when needed for writes. The allowlist observer uses targeted payload reads to compare copies.
+- **No rewrite when up to date.** The reconciler skips writes when a copy carries the source's `reflected-version`.
 - **Foreign Secrets are never touched.** A Secret with the same name but without `reflects: <this source>` is left alone, counted in `secret_reflector_foreign_skips_total` and reported as a `ForeignTarget` Warning event on the source. Emberstack, in contrast, deletes Secrets with the source's name in every previously matched namespace when a source loses its annotations — including Secrets it never created.
 - **Type changes.** Secret `type` is immutable; if it differs on one of the controller's own copies, the copy is deleted (UID precondition) and created again.
 - **One failing target does not block the others.** Every target is attempted; the source is retried with backoff until all succeed. Failures are logged and reported as `CopyFailed` events.
@@ -69,6 +69,47 @@ Suggested alerts: `increase(secret_reflector_errors_total[15m]) > 0`, `increase(
 
 Flags: `-allowlist`, `-listen`, `-resync`, `-workers`, `-kube-api-qps`, `-kube-api-burst`, `-leader-elect`, `-leader-election-namespace` (default `$POD_NAMESPACE`), `-leader-election-id`, `-log-json`, `-kubeconfig`.
 
+### Allowlisted copy metrics
+
+Each configured source and target pair has a `secret_reflector_copy_status` gauge and a
+`secret_reflector_copy_last_check_timestamp_seconds` gauge. Both carry `source_namespace`,
+`secret`, and `target_namespace`. The fleet's vmagent adds `cluster` when it scrapes.
+The active Lease holder serves these series. With leader election disabled, the singleton
+serves them. Choose the active pod for the configured Lease (`spec.holderIdentity`), since a
+recently replaced leader can still have samples in the metrics store. The old leader
+stops serving copy gauges when renewal fails, before attempting to release its Lease.
+
+| Status | Meaning |
+|---|---|
+| 0 | API read unavailable, the Secret changed during the check, or the first check is pending |
+| 1 | Target identifies this source in `reflects` and its data keys and bytes match |
+| 2 | Target identifies this source in `reflects` and its data keys or bytes differ |
+| 3 | Target namespace exists and the target Secret is missing |
+| 4 | Target namespace is absent or terminating |
+| 5 | A Secret with that name exists in the target namespace and its `reflects` does not identify this source |
+| 6 | Source Secret is missing |
+
+The timestamp is Unix seconds at completion, including failed attempts. It starts at zero.
+The observer checks the source, then the target namespace and the named Secret there.
+It rechecks the source metadata before publishing each pair to detect changes during the read.
+Secret events trigger checks, and a full sweep is queued every two minutes. One worker
+uses a shared 1 QPS, burst 2 budget across its API clients, so checks for large allowlists
+can take several minutes. Only allowlisted source or copy payloads are read, and only
+when their metadata calls for a comparison or the last comparison could not be completed.
+`reflected-version` helps validate cached comparisons. The gauge reports data equality
+even when the version marker is stale, and detects drift when the marker still matches.
+The observer also checks targets annotated manually with the expected `reflects` value.
+
+Example selectors for the active pod (substitute its name and your scrape labels):
+
+```promql
+secret_reflector_copy_status{cluster="msk",pod="<lease-holder>",source_namespace="cert-manager",secret="wildcard-therodev-tls"}
+time() - secret_reflector_copy_last_check_timestamp_seconds{cluster="msk",pod="<lease-holder>",source_namespace="cert-manager",secret="wildcard-therodev-tls"}
+```
+
+With annotation-only configuration, these series are absent. An allowlist change takes
+effect in the next process. Helm rolls the pods automatically via the allowlist checksum.
+
 ## Deploy
 
 `deploy/rbac.yaml` (ServiceAccount, cluster-wide Secrets and Namespaces, Events, a Lease in its own namespace) and `deploy/deployment.yaml` (2 replicas, runs as nobody 65534:65534, read-only root filesystem, 64 MiB limit).
@@ -94,7 +135,7 @@ Images: `ghcr.io/therodev-corp/secret-reflector:vX.Y.Z` (linux/amd64, linux/arm6
 
 `go test -race ./...` — unit tests on fake clients: list matching, targets, adoption without rewrite, rotation in place, foreign Secrets, type change, deleted source, source without annotations, namespace leaving the list, replaced copy, one failing target, gauges; allowlist parsing, unlisted annotated source ignored (no API calls), targets taken from the list, nothing deleted outside it, conflicting writer detected and adoption not reported, the shipped MSK pilot allowlist.
 
-`test/e2e.sh` — runs in CI on kind twice, with the plain manifests and with the Helm chart (`E2E_DEPLOY=helm`), (and on any throwaway cluster): deploys the MSK pilot with 2 replicas and checks that copies appear exactly in the allowlisted namespaces, an annotated but unlisted source (the CA) and an unannotated Secret are ignored, a foreign Opaque Secret is untouched, only the Lease holder writes, and after the leader is deleted the standby takes over and propagates a rotation with no conflicting writer.
+`test/e2e.sh` — runs in CI on kind twice, with the plain manifests and with the Helm chart (`E2E_DEPLOY=helm`), (and on any throwaway cluster): deploys the MSK pilot with 2 replicas and checks that copies appear exactly in the allowlisted namespaces, an annotated but unlisted source (the CA) and an unannotated Secret are ignored, a foreign Opaque Secret is untouched, only the Lease holder writes, and after the leader is deleted the standby takes over and propagates a rotation. It also checks the leader-only copy metrics, absent namespaces and sources, foreign targets, payload drift, and metric removal after an allowlist rollout.
 
 End-to-end on a K3s v1.36.5+k3s1 stand (cert-manager v1.21.3, Emberstack 10.0.81, 141 Secrets including 35 Helm-like Secrets of ~150 KiB, two wildcard certificates and a CA reflected into 17 namespaces, two foreign Opaque Secrets with a source's name):
 

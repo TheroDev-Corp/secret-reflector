@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/flowcontrol"
 	"k8s.io/client-go/util/workqueue"
 
 	"github.com/TheroDev-Corp/secret-reflector/internal/reflector"
@@ -98,7 +99,17 @@ func main() {
 	var ready atomic.Bool
 	go serve(ctx, log, *addr, reg, &ready)
 
-	run := func(ctx context.Context) {
+	run := func(ctx, observationCtx context.Context) {
+		var observer *reflector.CopyObserver
+		if allow != nil {
+			observerConfig := rest.CopyConfig(cfg)
+			observerConfig.RateLimiter = flowcontrol.NewTokenBucketRateLimiter(1, 2)
+			observerConfig.Timeout = 10 * time.Second
+			observer = reflector.NewCopyObserver(kubernetes.NewForConfigOrDie(observerConfig),
+				metadata.NewForConfigOrDie(observerConfig), allow)
+			go observer.Run(observationCtx, metrics)
+		}
+
 		secretInf := metadatainformer.NewFilteredMetadataInformer(mc, schema.GroupVersionResource{Version: "v1", Resource: "secrets"},
 			metav1.NamespaceAll, 0, cache.Indexers{}, nil).Informer()
 		nsFactory := informers.NewSharedInformerFactory(kc, 0)
@@ -111,6 +122,9 @@ func main() {
 				obj = t.Obj
 			}
 			if m, ok := obj.(metav1.Object); ok {
+				if observer != nil {
+					observer.SecretChanged(m)
+				}
 				if k := r.SourceOfAllowed(m); k != "" {
 					queue.Add(k)
 				}
@@ -130,7 +144,26 @@ func main() {
 			log.Error("secret handler", "err", err)
 			os.Exit(1)
 		}
-		if _, err := nsInf.AddEventHandler(cache.ResourceEventHandlerFuncs{AddFunc: enqueueAll, DeleteFunc: enqueueAll}); err != nil {
+		namespaceChanged := func(obj any) {
+			if observer == nil {
+				return
+			}
+			if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+				obj = t.Obj
+			}
+			if ns, ok := obj.(metav1.Object); ok {
+				observer.NamespaceChanged(ns.GetName())
+			}
+		}
+		namespaceAddedOrDeleted := func(obj any) {
+			enqueueAll(obj)
+			namespaceChanged(obj)
+		}
+		if _, err := nsInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+			AddFunc:    namespaceAddedOrDeleted,
+			DeleteFunc: namespaceAddedOrDeleted,
+			UpdateFunc: func(_, n any) { namespaceChanged(n) },
+		}); err != nil {
 			log.Error("namespace handler", "err", err)
 			os.Exit(1)
 		}
@@ -177,7 +210,7 @@ func main() {
 	}
 
 	if !*leaderElect {
-		run(ctx)
+		run(ctx, ctx)
 		return
 	}
 	id, _ := os.Hostname()
@@ -187,17 +220,45 @@ func main() {
 		LockConfig: resourcelock.ResourceLockConfig{Identity: id, EventRecorder: recorder},
 	}
 	ready.Store(true) // a standby replica is healthy; only the leader writes
-	leaderelection.RunOrDie(ctx, leaderelection.LeaderElectionConfig{
+	runLeaderElection(ctx, leaderelection.LeaderElectionConfig{
 		Lock: lock, ReleaseOnCancel: true, Name: *leaseName,
 		LeaseDuration: 30 * time.Second, RenewDeadline: 20 * time.Second, RetryPeriod: 5 * time.Second,
 		Callbacks: leaderelection.LeaderCallbacks{
-			OnStartedLeading: func(ctx context.Context) { log.Info("leading", "id", id); run(ctx) },
 			OnStoppedLeading: func() {
 				log.Info("lost leadership, exiting", "id", id)
 				os.Exit(0) // restart clean: informers and queue are not reusable
 			},
 		},
+	}, func(ctx, observationCtx context.Context) {
+		log.Info("leading", "id", id)
+		run(ctx, observationCtx)
 	})
+}
+
+type leaseElectionRequestKey struct{}
+
+type observedLeaseLock struct {
+	resourcelock.Interface
+	stopObserving context.CancelFunc
+}
+
+func (l *observedLeaseLock) Get(ctx context.Context) (*resourcelock.LeaderElectionRecord, []byte, error) {
+	// client-go v0.36.0 starts release with a detached Get before canceling
+	// OnStartedLeading's context. Stop publishing before that Get can block.
+	if ctx.Value(leaseElectionRequestKey{}) == nil {
+		l.stopObserving()
+	}
+	return l.Interface.Get(ctx)
+}
+
+func runLeaderElection(ctx context.Context, config leaderelection.LeaderElectionConfig, run func(context.Context, context.Context)) {
+	observationCtx, stopObserving := context.WithCancel(ctx)
+	defer stopObserving()
+	config.Lock = &observedLeaseLock{config.Lock, stopObserving}
+	config.Callbacks.OnStartedLeading = func(leaderCtx context.Context) { run(leaderCtx, observationCtx) }
+	// The acquire and renew requests inherit this marker. Release uses a
+	// background context so it can complete after the parent is canceled.
+	leaderelection.RunOrDie(context.WithValue(ctx, leaseElectionRequestKey{}, true), config)
 }
 
 func serve(ctx context.Context, log *slog.Logger, addr string, reg *prometheus.Registry, ready *atomic.Bool) {
