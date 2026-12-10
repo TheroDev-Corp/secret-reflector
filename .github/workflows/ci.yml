@@ -41,12 +41,12 @@ jobs:
         with:
           context: .
           load: true
-          tags: ghcr.io/therodev-corp/secret-reflector:v0.1.0
+          tags: ghcr.io/therodev-corp/secret-reflector:v0.1.1
           build-args: VERSION=e2e
       - uses: helm/kind-action@v1
         with:
           cluster_name: e2e
-      - run: kind load docker-image ghcr.io/therodev-corp/secret-reflector:v0.1.0 --name e2e
+      - run: kind load docker-image ghcr.io/therodev-corp/secret-reflector:v0.1.1 --name e2e
       - uses: azure/setup-helm@v4
       - run: ./test/e2e.sh
         env:

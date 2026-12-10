@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/flowcontrol"
 	"k8s.io/client-go/util/workqueue"
 
 	"github.com/TheroDev-Corp/secret-reflector/internal/reflector"
@@ -99,6 +100,16 @@ func main() {
 	go serve(ctx, log, *addr, reg, &ready)
 
 	run := func(ctx context.Context) {
+		var observer *reflector.CopyObserver
+		if allow != nil {
+			observerConfig := rest.CopyConfig(cfg)
+			observerConfig.RateLimiter = flowcontrol.NewTokenBucketRateLimiter(1, 2)
+			observerConfig.Timeout = 10 * time.Second
+			observer = reflector.NewCopyObserver(kubernetes.NewForConfigOrDie(observerConfig),
+				metadata.NewForConfigOrDie(observerConfig), allow)
+			go observer.Run(ctx, metrics)
+		}
+
 		secretInf := metadatainformer.NewFilteredMetadataInformer(mc, schema.GroupVersionResource{Version: "v1", Resource: "secrets"},
 			metav1.NamespaceAll, 0, cache.Indexers{}, nil).Informer()
 		nsFactory := informers.NewSharedInformerFactory(kc, 0)
@@ -111,6 +122,9 @@ func main() {
 				obj = t.Obj
 			}
 			if m, ok := obj.(metav1.Object); ok {
+				if observer != nil {
+					observer.SecretChanged(m)
+				}
 				if k := r.SourceOfAllowed(m); k != "" {
 					queue.Add(k)
 				}
@@ -130,7 +144,26 @@ func main() {
 			log.Error("secret handler", "err", err)
 			os.Exit(1)
 		}
-		if _, err := nsInf.AddEventHandler(cache.ResourceEventHandlerFuncs{AddFunc: enqueueAll, DeleteFunc: enqueueAll}); err != nil {
+		namespaceChanged := func(obj any) {
+			if observer == nil {
+				return
+			}
+			if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+				obj = t.Obj
+			}
+			if ns, ok := obj.(metav1.Object); ok {
+				observer.NamespaceChanged(ns.GetName())
+			}
+		}
+		namespaceAddedOrDeleted := func(obj any) {
+			enqueueAll(obj)
+			namespaceChanged(obj)
+		}
+		if _, err := nsInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+			AddFunc:    namespaceAddedOrDeleted,
+			DeleteFunc: namespaceAddedOrDeleted,
+			UpdateFunc: func(_, n any) { namespaceChanged(n) },
+		}); err != nil {
 			log.Error("namespace handler", "err", err)
 			os.Exit(1)
 		}
